@@ -1,10 +1,11 @@
 # WhatsApp connector for KIAgent
 
-An **unofficial** WhatsApp connector for KIAgent (v2 extension platform). It
+An **unofficial** WhatsApp connector for [KIAgent](https://localkiagent.com/) (v2 extension platform). It
 links your WhatsApp number as a companion device through the
 [Baileys](https://github.com/WhiskeySockets/Baileys) library and ingests your
 chats — one searchable document per chat per day, plus downloaded media — into
 your local KIAgent digital memory.
+[Connect KIAgent to Claude or ChatGPT](https://localkiagent.com/connect).
 
 ## ⚠️ Ban risk (read this first)
 
