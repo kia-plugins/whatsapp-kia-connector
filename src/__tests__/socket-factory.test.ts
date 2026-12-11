@@ -14,10 +14,12 @@ jest.mock('@whiskeysockets/baileys', () => ({
   __esModule: true,
   default: jest.fn(),
   fetchLatestBaileysVersion: jest.fn(),
+  fetchLatestWaWebVersion: jest.fn(),
 }));
 
 import makeWASocket, {
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
 } from '@whiskeysockets/baileys';
 import type { AuthenticationState } from '@whiskeysockets/baileys';
 
@@ -25,8 +27,14 @@ import { createDefaultSocketFactory, VERSION_CACHE_FILE } from '../source';
 
 const mockMake = makeWASocket as unknown as jest.Mock;
 const mockFetch = fetchLatestBaileysVersion as unknown as jest.Mock;
+const mockWeb = fetchLatestWaWebVersion as unknown as jest.Mock;
 
 const GOOD = [2, 3000, 1043857760];
+const ACCEPTED = [2, 3000, 1056491763];
+const LIVE = [2, 3000, 1057597896];
+/** What both Baileys fetchers answer when they could not reach their source:
+ *  the version bundled with the library, marked as not the latest. */
+const BUNDLED_FALLBACK = { version: [2, 3000, 1023223821], isLatest: false };
 const AUTH = {} as AuthenticationState;
 
 /** A socket whose `connection.update` the test can drive. */
@@ -47,6 +55,8 @@ describe('createDefaultSocketFactory', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-factory-'));
     mockMake.mockReset();
     mockFetch.mockReset();
+    mockWeb.mockReset();
+    mockWeb.mockResolvedValue(BUNDLED_FALLBACK);
     mockMake.mockImplementation(() => fakeSocket().sock);
   });
 
@@ -55,7 +65,7 @@ describe('createDefaultSocketFactory', () => {
   });
 
   it('passes a fetched version straight through', async () => {
-    mockFetch.mockResolvedValue({ version: GOOD });
+    mockFetch.mockResolvedValue({ version: GOOD, isLatest: true });
 
     const make = await createDefaultSocketFactory(dir)(AUTH);
     make();
@@ -68,7 +78,7 @@ describe('createDefaultSocketFactory', () => {
     // default — makeWASocket spreads it over DEFAULT_CONNECTION_CONFIG, so the
     // key must be absent, not present-and-undefined. An assertion of
     // `version === undefined` passes on the buggy code; `in` does not.
-    mockFetch.mockResolvedValue({ version: undefined });
+    mockFetch.mockResolvedValue({ version: undefined, isLatest: true });
 
     const make = await createDefaultSocketFactory(dir)(AUTH);
     make();
@@ -86,7 +96,7 @@ describe('createDefaultSocketFactory', () => {
   });
 
   it('caches the version once a connection opens, and reuses it when offline', async () => {
-    mockFetch.mockResolvedValue({ version: GOOD });
+    mockFetch.mockResolvedValue({ version: GOOD, isLatest: true });
     const opened = fakeSocket();
     mockMake.mockImplementation(() => opened.sock);
 
@@ -112,7 +122,7 @@ describe('createDefaultSocketFactory', () => {
   });
 
   it('does not cache a version that never opened a connection', async () => {
-    mockFetch.mockResolvedValue({ version: GOOD });
+    mockFetch.mockResolvedValue({ version: GOOD, isLatest: true });
 
     const make = await createDefaultSocketFactory(dir)(AUTH);
     make(); // connects, then dies without ever reaching 'open'
@@ -121,11 +131,56 @@ describe('createDefaultSocketFactory', () => {
   });
 
   it('reports the version it resolved to the session log', async () => {
-    mockFetch.mockResolvedValue({ version: GOOD });
+    mockFetch.mockResolvedValue({ version: GOOD, isLatest: true });
     const logs: string[] = [];
 
     await createDefaultSocketFactory(dir)(AUTH, (_l, m) => logs.push(m));
 
     expect(logs.join('\n')).toContain('2.3000.1043857760');
+  });
+
+  it('keeps the last accepted version when both fetches answer with the bundled fallback', async () => {
+    // 2026-12-05: the Baileys version file went 404. The fetcher does not
+    // reject then, it answers with the version bundled in the library, which
+    // WhatsApp had long stopped accepting (405 on every login).
+    fs.writeFileSync(
+      path.join(dir, VERSION_CACHE_FILE),
+      JSON.stringify({ version: ACCEPTED }),
+    );
+    mockFetch.mockResolvedValue(BUNDLED_FALLBACK);
+
+    const make = await createDefaultSocketFactory(dir)(AUTH);
+    make();
+
+    expect(configOf().version).toEqual(ACCEPTED);
+  });
+
+  it('omits the version key when both fetches answer with the bundled fallback and nothing is cached', async () => {
+    mockFetch.mockResolvedValue(BUNDLED_FALLBACK);
+
+    const make = await createDefaultSocketFactory(dir)(AUTH);
+    make();
+
+    expect('version' in configOf()).toBe(false);
+  });
+
+  it('takes the version WhatsApp web itself reports, ahead of the Baileys file', async () => {
+    mockWeb.mockResolvedValue({ version: LIVE, isLatest: true });
+    mockFetch.mockResolvedValue({ version: GOOD, isLatest: true });
+
+    const make = await createDefaultSocketFactory(dir)(AUTH);
+    make();
+
+    expect(configOf().version).toEqual(LIVE);
+  });
+
+  it('uses the Baileys file when WhatsApp web cannot be read', async () => {
+    mockWeb.mockRejectedValue(new Error('ENOTFOUND'));
+    mockFetch.mockResolvedValue({ version: GOOD, isLatest: true });
+
+    const make = await createDefaultSocketFactory(dir)(AUTH);
+    make();
+
+    expect(configOf().version).toEqual(GOOD);
   });
 });

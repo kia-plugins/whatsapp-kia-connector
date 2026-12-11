@@ -11,6 +11,7 @@ import path from 'node:path';
 
 import makeWASocket, {
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
 } from '@whiskeysockets/baileys';
 import type { AuthenticationState, proto, WASocket } from '@whiskeysockets/baileys';
@@ -28,6 +29,7 @@ import type {
 
 import {
   fileVersionCache,
+  isWaVersion,
   VersionResolver,
   type VersionLog,
 } from './version';
@@ -95,6 +97,29 @@ export const PAIRING_BROWSER = Browsers.ubuntu('Chrome');
 export const VERSION_CACHE_FILE = 'wa-version.json';
 
 /**
+ * The version as a source on the network reports it right now, or nothing.
+ *
+ * Neither Baileys fetcher rejects when it cannot reach its source: it answers
+ * with the version bundled in the library and `isLatest: false`. Taking that as
+ * a fetched version replaced a working one with a version WhatsApp refuses
+ * (2026-12-05: the Baileys version file went 404, every login got 405). So only
+ * an `isLatest` answer counts. WhatsApp web's own revision is asked first: it
+ * is what WhatsApp accepts today, and it does not depend on a file in someone
+ * else's repository.
+ */
+async function fetchLiveVersion(): Promise<unknown> {
+  const sources = [
+    () => fetchLatestWaWebVersion({}),
+    () => fetchLatestBaileysVersion(),
+  ];
+  for (const ask of sources) {
+    const answer = await ask().catch(() => undefined);
+    if (answer?.isLatest && isWaVersion(answer.version)) return answer.version;
+  }
+  return undefined;
+}
+
+/**
  * Production socket factory. One resolver per source instance, so every account
  * and every reconnect shares the same (refreshing) protocol version — see
  * version.ts for the two outages that shaped this.
@@ -104,7 +129,7 @@ export function createDefaultSocketFactory(
 ): (auth: AuthenticationState, log?: VersionLog) => Promise<() => WASocket> {
   const resolver = new VersionResolver({
     cache: fileVersionCache(path.join(dataDir, VERSION_CACHE_FILE)),
-    fetchVersion: () => fetchLatestBaileysVersion().then((r) => r.version),
+    fetchVersion: fetchLiveVersion,
   });
 
   return async (auth, log) => {
