@@ -81,10 +81,13 @@ async function harness(opts: HarnessOpts = {}) {
 
   const ev = new EventEmitter();
   const state = { made: 0, ended: 0 };
+  /** `onEnd` plays what the library still emits while its socket closes. */
+  const h: { onEnd?: () => void } = {};
   const sock = {
     ev: { on: ev.on.bind(ev), off: ev.off.bind(ev) },
     end: () => {
       state.ended += 1;
+      h.onEnd?.();
     },
     ws: { close: () => {} },
   } as unknown as WASocket;
@@ -144,7 +147,7 @@ async function harness(opts: HarnessOpts = {}) {
     .pull(session, opts.cursor === undefined ? { lastTsMs: 0, outbound: 1 } : opts.cursor)
     [Symbol.asyncIterator]();
 
-  return { dir, authFile, ev, state, queried, source, controller, logs, it };
+  return Object.assign(h, { dir, authFile, ev, state, queried, source, controller, logs, it });
 }
 
 async function nextBatch(
@@ -883,6 +886,19 @@ describe('pull — shutdown paths', () => {
     const done = await h.it.next();
     expect(done.done).toBe(true);
     expect(h.state.ended).toBeGreaterThanOrEqual(1); // socket was stopped
+  });
+
+  it('abort keeps the messages the library hands over while its socket closes', async () => {
+    const h = await harness({ flushDebounceMs: 60_000 });
+    h.onEnd = () =>
+      h.ev.emit('messages.upsert', { type: 'append', messages: [textMsg('B1', T0_SEC, 'buffered')] });
+    const pending = h.it.next();
+    await waitFor(() => h.state.made === 1);
+
+    h.controller.abort();
+    const final = await nextBatch(h.it, pending);
+    expect((final.items[0] as DayItem).messages.map((m) => m.id)).toEqual(['B1']);
+    expect((await h.it.next()).done).toBe(true);
   });
 
   it('completes immediately when aborted before any event', async () => {

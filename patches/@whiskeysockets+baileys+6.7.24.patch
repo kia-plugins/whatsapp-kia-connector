@@ -1,5 +1,5 @@
 diff --git a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
-index c46b096..8931dea 100644
+index c46b096..a2967db 100644
 --- a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
 +++ b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
 @@ -16,6 +16,9 @@ export const makeMessagesRecvSocket = (config) => {
@@ -76,3 +76,122 @@ index c46b096..8931dea 100644
                      }
                      else {
                          // no type in the receipt => message delivered
+@@ -867,9 +889,18 @@ export const makeMessagesRecvSocket = (config) => {
+                         onUnexpectedError(new Error(`unknown offline node type: ${type}`), 'processing offline node');
+                         continue;
+                     }
+-                    await nodeProcessor(node);
++                    try {
++                        await nodeProcessor(node);
++                    }
++                    catch (error) {
++                        // kia: one bad stanza must not hold up all behind it.
++                        onUnexpectedError(error, 'processing offline node');
++                    }
+                 }
+                 isProcessing = false;
++                // kia: these were confirmed to WhatsApp; do not keep them back
++                // until the whole queue is through.
++                ev.flush();
+             };
+             promise().catch(error => onUnexpectedError(error, 'processing offline nodes'));
+         };
+@@ -1031,6 +1062,11 @@ export const makeMessagesRecvSocket = (config) => {
+     ws.on('CB:notification', async (node) => {
+         processNode('notification', node, 'handling notification', handleNotification);
+     });
++    // kia: unconfirmed, WhatsApp ends the stream after 50 minutes and delivers
++    // it again on the next connect (WhiskeySockets/Baileys#2858).
++    ws.on('CB:status', (node) => {
++        sendMessageAck(node).catch(error => onUnexpectedError(error, 'confirming a status update'));
++    });
+     ws.on('CB:ack,class:message', (node) => {
+         handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
+     });
+diff --git a/node_modules/@whiskeysockets/baileys/lib/Socket/socket.js b/node_modules/@whiskeysockets/baileys/lib/Socket/socket.js
+index c819745..7824795 100644
+--- a/node_modules/@whiskeysockets/baileys/lib/Socket/socket.js
++++ b/node_modules/@whiskeysockets/baileys/lib/Socket/socket.js
+@@ -243,6 +243,10 @@ export const makeSocket = (config) => {
+         logger.info({ trace: error?.stack }, error ? 'connection errored' : 'connection closed');
+         clearInterval(keepAliveReq);
+         clearTimeout(qrTimer);
++        stopOfflineCatchUp();
++        // kia: what is still buffered was confirmed to WhatsApp, which will
++        // not deliver it again. Hand it over while someone is listening.
++        ev.flush();
+         ws.removeAllListeners('close');
+         ws.removeAllListeners('open');
+         ws.removeAllListeners('message');
+@@ -497,8 +501,17 @@ export const makeSocket = (config) => {
+     });
+     // login complete
+     ws.on('CB:success', async (node) => {
+-        await uploadPreKeysToServerIfRequired();
+-        await sendPassiveIq('active');
++        try {
++            await uploadPreKeysToServerIfRequired();
++            await sendPassiveIq('active');
++        }
++        catch (error) {
++            // kia: nobody awaits this; unhandled, it ends the process. Without
++            // these answers the login is not complete, so connect afresh.
++            logger.warn({ error }, 'login not completed');
++            end(error);
++            return;
++        }
+         logger.info('opened connection to WA');
+         clearTimeout(qrTimer); // will never happen in all likelyhood -- but just in case WA sends success on first try
+         ev.emit('creds.update', { me: { ...authState.creds.me, lid: node.attrs.lid } });
+@@ -517,13 +530,41 @@ export const makeSocket = (config) => {
+     ws.on('CB:ib,,downgrade_webclient', () => {
+         end(new Boom('Multi-device beta not joined', { statusCode: DisconnectReason.multideviceMismatch }));
+     });
+-    ws.on('CB:ib,,offline_preview', (node) => {
+-        logger.info('offline preview received', JSON.stringify(node));
++    // kia: WhatsApp hands over one batch of waiting stanzas per request and
++    // holds the rest, new ones included, until it is asked again. Same as
++    // upstream (WhiskeySockets/Baileys#3014) and WhatsApp Web: ask for the next
++    // batch once the current one stops arriving, until the end marker.
++    let offlineCatchUp = false;
++    let offlineBatchTimer;
++    const stopOfflineCatchUp = () => {
++        offlineCatchUp = false;
++        clearTimeout(offlineBatchTimer);
++    };
++    const requestOfflineBatch = () => {
+         sendNode({
+             tag: 'ib',
+             attrs: {},
+             content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
++        }).catch(error => {
++            logger.warn({ error }, 'failed to request waiting messages');
++            requestOfflineBatchSoon();
+         });
++    };
++    const requestOfflineBatchSoon = () => {
++        clearTimeout(offlineBatchTimer);
++        if (offlineCatchUp) {
++            offlineBatchTimer = setTimeout(requestOfflineBatch, 100);
++        }
++    };
++    ws.on('frame', (frame) => {
++        if (offlineCatchUp && frame.attrs?.offline !== undefined) {
++            requestOfflineBatchSoon();
++        }
++    });
++    ws.on('CB:ib,,offline_preview', (node) => {
++        logger.info({ waiting: getBinaryNodeChild(node, 'offline_preview')?.attrs }, 'offline preview received');
++        offlineCatchUp = !closed;
++        requestOfflineBatch();
+     });
+     ws.on('CB:ib,,edge_routing', (node) => {
+         const edgeRoutingNode = getBinaryNodeChild(node, 'edge_routing');
+@@ -545,6 +586,7 @@ export const makeSocket = (config) => {
+     });
+     // called when all offline notifs are handled
+     ws.on('CB:ib,,offline', (node) => {
++        stopOfflineCatchUp();
+         const child = getBinaryNodeChild(node, 'offline');
+         const offlineNotifs = +(child?.attrs.count || 0);
+         logger.info(`handled ${offlineNotifs} offline messages/notifications`);

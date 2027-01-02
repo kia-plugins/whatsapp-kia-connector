@@ -326,6 +326,9 @@ export class WhatsAppPullRuntime {
   }
 
   private async doStop(): Promise<void> {
+    // First, while messages are still taken in: closing makes the library hand
+    // over what it has buffered, and WhatsApp will not deliver that again.
+    const socketStopped = this.socket.stop();
     this.closed = true;
     // Free any in-flight media download NOW: its CDN fetch aborts and
     // boundedDownload's race arm resolves null, so the drain can wind down.
@@ -343,7 +346,7 @@ export class WhatsAppPullRuntime {
       this.contactsSaveTimer = undefined;
       this.saveContacts();
     }
-    await this.socket.stop();
+    await socketStopped;
     // Bounded wait: a downloader that ignores the abort must not hold the
     // generator hostage — after the deadline, proceed with the shutdown (the
     // straggler's later resolution is a no-op: drainMedia re-checks `closed`
