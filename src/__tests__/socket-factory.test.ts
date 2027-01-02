@@ -73,6 +73,25 @@ describe('createDefaultSocketFactory', () => {
     expect(configOf().version).toEqual(GOOD);
   });
 
+  it('keeps the retry counts of undecryptable messages across reconnects', async () => {
+    // Without this every reconnect asks again as a first try, which never
+    // carries the keys the sender needs to repair the session.
+    mockFetch.mockResolvedValue({ version: GOOD, isLatest: true });
+    type Cache = { get(k: string): unknown; set(k: string, v: unknown): void };
+    const cacheOf = (call: number) => configOf(call).msgRetryCounterCache as Cache;
+
+    const factory = createDefaultSocketFactory(dir);
+    const make = await factory(AUTH);
+    make();
+    cacheOf(0).set('message:1', 1);
+    make();
+    const otherAccount = await factory({} as AuthenticationState);
+    otherAccount();
+
+    expect(cacheOf(1).get('message:1')).toBe(1);
+    expect(cacheOf(2).get('message:1')).toBeUndefined();
+  });
+
   it('OMITS the version key when there is nothing to send', async () => {
     // The Aug-11 outage: `version: undefined` does NOT fall back to Baileys'
     // default — makeWASocket spreads it over DEFAULT_CONNECTION_CONFIG, so the

@@ -7,6 +7,11 @@
  * Runs the real library against a local WebSocket that never answers; the
  * test plays WhatsApp by emitting stanzas on the client. The library writes
  * every outgoing stanza to its trace log, which is what the test reads.
+ *
+ * 2027-01-02 (the same user): with the crash gone, 198 such messages came
+ * back on every connect. Each was asked for again as a first try, without the
+ * keys the sender needs to start over, five seconds apart, and never settled;
+ * WhatsApp ended the stream every 50 minutes and delivered them all again.
  */
 import type { AddressInfo } from 'node:net';
 
@@ -69,7 +74,9 @@ describe('a message this device cannot decrypt', () => {
 
   /** Connects, plays one undecryptable message, and refuses the resend
    *  request to the phone when the library makes it. */
-  async function receiveUndecryptable(): Promise<{ retries: () => string[]; refused: () => number }> {
+  async function receiveUndecryptable(
+    deliveries: Array<{ id?: string; offline?: string }> = [{}],
+  ): Promise<{ retries: () => string[]; acks: () => string[]; refused: () => number }> {
     const sent: string[] = [];
     let refused = 0;
     const logger = {
@@ -101,31 +108,72 @@ describe('a message this device cannot decrypt', () => {
       version: [2, 3000, 1],
     });
     await until(() => sock!.ws.isOpen, 5_000);
-    const message: BinaryNode = {
-      tag: 'message',
-      attrs: {
-        id: MESSAGE_ID,
-        from: '41790000000@s.whatsapp.net',
-        recipient: '214172956680420@lid',
-        type: 'text',
-        t: '1798524097',
-      },
-      content: [{ tag: 'enc', attrs: { v: '2', type: 'msg' }, content: new Uint8Array(64).fill(3) }],
-    };
-    client().emit('CB:message', message);
+    for (const { id = MESSAGE_ID, offline } of deliveries) {
+      const message: BinaryNode = {
+        tag: 'message',
+        attrs: {
+          id,
+          from: '41790000000@s.whatsapp.net',
+          recipient: '214172956680420@lid',
+          type: 'text',
+          t: '1798524097',
+          ...(offline ? { offline } : {}),
+        },
+        content: [{ tag: 'enc', attrs: { v: '2', type: 'msg' }, content: new Uint8Array(64).fill(3) }],
+      };
+      client().emit('CB:message', message);
+    }
     return {
       retries: () => sent.filter((x) => x.includes('<receipt') && x.includes("type='retry'")),
+      acks: () => sent.filter((x) => x.includes('<ack') && x.includes("class='message'")),
       refused: () => refused,
     };
   }
 
   it('is still asked for again when WhatsApp refuses the resend request to the phone', async () => {
     const { retries, refused } = await receiveUndecryptable();
-    await until(() => retries().length > 0, 9_000);
+    await until(() => retries().length > 0 && refused() > 0, 9_000);
 
     expect(refused()).toBeGreaterThan(0);
     expect(retries()).toHaveLength(1);
     expect(retries()[0]).toContain(`id='${MESSAGE_ID}'`);
+  }, 20_000);
+
+  it('is left unsettled on its first delivery, so the sender can answer the retry', async () => {
+    const { retries, acks } = await receiveUndecryptable();
+    await until(() => retries().length > 0, 9_000);
+    await new Promise((r) => setTimeout(r, 300));
+
+    expect(retries()[0]).toContain("count='1'");
+    expect(acks()).toEqual([]);
+  }, 20_000);
+
+  it('is asked for with new keys and settled when WhatsApp delivers it again', async () => {
+    const { retries, acks } = await receiveUndecryptable([{ offline: '9' }]);
+    await until(() => acks().length > 0, 9_000);
+
+    expect(retries()).toHaveLength(1);
+    expect(retries()[0]).toContain("count='2'");
+    expect(retries()[0]).toContain('<keys');
+    expect(acks()).toHaveLength(1);
+    expect(acks()[0]).toContain(`id='${MESSAGE_ID}'`);
+  }, 20_000);
+
+  it('is settled without another request once the retries are used up', async () => {
+    const { retries, acks } = await receiveUndecryptable(Array.from({ length: 8 }, () => ({})));
+    await until(() => acks().length >= 7, 12_000);
+
+    expect(retries()).toHaveLength(5);
+    expect(acks()).toHaveLength(7);
+  }, 20_000);
+
+  it('does not hold up the ones behind it', async () => {
+    const ids = ['A1', 'A2', 'A3', 'A4', 'A5'];
+    const { retries } = await receiveUndecryptable(ids.map((id) => ({ id })));
+    // One phone request alone waits five seconds.
+    await until(() => retries().length >= ids.length, 4_000);
+
+    expect(retries()).toHaveLength(ids.length);
   }, 20_000);
 
   it('leaves no unhandled rejection when the connection drops before it can be asked for again', async () => {

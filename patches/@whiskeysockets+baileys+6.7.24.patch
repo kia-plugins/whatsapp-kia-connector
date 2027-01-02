@@ -1,26 +1,72 @@
 diff --git a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
-index c46b096..8b5216d 100644
+index c46b096..8931dea 100644
 --- a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
 +++ b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
-@@ -97,8 +97,15 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -16,6 +16,9 @@ export const makeMessagesRecvSocket = (config) => {
+     const { ev, authState, ws, processingMutex, signalRepository, query, upsertMessage, resyncAppState, onUnexpectedError, assertSessions, sendNode, relayMessage, sendReceipt, uploadPreKeys, sendPeerDataOperationMessage } = sock;
+     /** this mutex ensures that each retryRequest will wait for the previous one to finish */
+     const retryMutex = makeMutex();
++    // kia: requests to the phone wait five seconds each; on their own queue
++    // they do not hold up the retry receipts.
++    const phoneResendMutex = makeMutex();
+     const msgRetryCache = config.msgRetryCounterCache ||
+         new NodeCache({
+             stdTTL: DEFAULT_CACHE_TTLS.MSG_RETRY, // 1 hour
+@@ -86,19 +89,32 @@ export const makeMessagesRecvSocket = (config) => {
+         const { key: msgKey } = fullMessage;
+         const msgId = msgKey.id;
+         const key = `${msgId}:${msgKey?.participant}`;
+-        let retryCount = msgRetryCache.get(key) || 0;
+-        if (retryCount >= maxMsgRetryCount) {
+-            logger.debug({ retryCount, msgId }, 'reached retry limit, clearing');
+-            msgRetryCache.del(key);
++        const asked = msgRetryCache.get(key) || 0;
++        // kia: WhatsApp counts its deliveries of a stanza in `offline`.
++        const redelivered = asked > 0 || Number(node.attrs.offline) > 1;
++        if (asked >= maxMsgRetryCount) {
++            // kia: unsettled, WhatsApp delivers it again on every connect. The
++            // count stays, or the next delivery would start a new round.
++            logger.warn({ retryCount: asked, msgId }, 'reached retry limit, settling the message');
++            await sendMessageAck(node);
+             return;
+         }
+-        retryCount += 1;
++        // kia: a redelivered message was asked for before, maybe by an earlier
++        // run of the app. From the second request on, the keys go along.
++        const retryCount = Math.max(asked + 1, redelivered ? 2 : 1);
+         msgRetryCache.set(key, retryCount);
          const { account, signedPreKey, signedIdentityKey: identityKey } = authState.creds;
-         if (retryCount === 1) {
-             //request a resend via phone
+-        if (retryCount === 1) {
+-            //request a resend via phone
 -            const msgId = await requestPlaceholderResend(msgKey);
 -            logger.debug(`sendRetryRequest: requested placeholder resend for message ${msgId}`);
-+            // kia: the phone's resend is optional. WhatsApp can refuse it
-+            // (bad-request); the retry receipt below must still go out.
-+            try {
++        if (asked === 0) {
++            // request a resend via phone
++            // kia: optional, and WhatsApp can refuse it (bad-request); the
++            // retry receipt below neither waits for it nor depends on it.
++            phoneResendMutex.mutex(async () => {
++                if (!ws.isOpen) {
++                    return;
++                }
 +                const requestId = await requestPlaceholderResend(msgKey);
 +                logger.debug(`sendRetryRequest: requested placeholder resend for message ${requestId}`);
-+            }
-+            catch (err) {
-+                logger.warn({ err, msgId }, 'failed to request placeholder resend');
-+            }
++            }).catch(err => logger.warn({ err, msgId }, 'failed to request placeholder resend'));
          }
          const deviceIdentity = encodeSignedDeviceIdentity(account, true);
          await authState.keys.transaction(async () => {
-@@ -666,7 +673,8 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -153,6 +169,11 @@ export const makeMessagesRecvSocket = (config) => {
+             await sendNode(receipt);
+             logger.info({ msgAttrs: node.attrs, retryCount }, 'sent retry receipt');
+         });
++        if (redelivered) {
++            // kia: the receipt did not settle it last time. The sender answers
++            // with a new stanza, so this undecryptable copy can go.
++            await sendMessageAck(node);
++        }
+     };
+     const handleEncryptNotification = async (node) => {
+         const from = node.attrs.from;
+@@ -666,7 +687,8 @@ export const makeMessagesRecvSocket = (config) => {
                              else {
                                  logger.debug({ node }, 'connection closed, ignoring retry req');
                              }

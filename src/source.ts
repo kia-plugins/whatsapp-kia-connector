@@ -14,7 +14,12 @@ import makeWASocket, {
   fetchLatestWaWebVersion,
   Browsers,
 } from '@whiskeysockets/baileys';
-import type { AuthenticationState, proto, WASocket } from '@whiskeysockets/baileys';
+import type {
+  AuthenticationState,
+  proto,
+  UserFacingSocketConfig,
+  WASocket,
+} from '@whiskeysockets/baileys';
 
 import { SourceAuthError } from '@kiagent/connector-sdk';
 import type {
@@ -119,6 +124,28 @@ async function fetchLiveVersion(): Promise<unknown> {
   return undefined;
 }
 
+/** Far above the messages WhatsApp holds back at once; only bounds memory. */
+const RETRY_COUNTS_MAX = 10_000;
+
+/**
+ * How often each undecryptable message was asked for. Baileys keeps this per
+ * socket by default, so after a reconnect every request was a first one again,
+ * and a first one never carries the keys that repair the session.
+ */
+function retryCounts(): NonNullable<UserFacingSocketConfig['msgRetryCounterCache']> {
+  const counts = new Map<string, unknown>();
+  return {
+    get: <T>(key: string) => counts.get(key) as T | undefined,
+    set: (key, value) => {
+      counts.delete(key);
+      counts.set(key, value);
+      if (counts.size > RETRY_COUNTS_MAX) counts.delete(counts.keys().next().value!);
+    },
+    del: (key) => void counts.delete(key),
+    flushAll: () => counts.clear(),
+  };
+}
+
 /**
  * Production socket factory. One resolver per source instance, so every account
  * and every reconnect shares the same (refreshing) protocol version — see
@@ -134,6 +161,7 @@ export function createDefaultSocketFactory(
 
   return async (auth, log) => {
     await resolver.init(log);
+    const msgRetryCounterCache = retryCounts();
     return () => {
       // Read per (re)connect, not once per session: a session that opened
       // during a network outage heals on its next reconnect instead of
@@ -148,6 +176,7 @@ export function createDefaultSocketFactory(
         auth,
         browser: PAIRING_BROWSER,
         syncFullHistory: true,
+        msgRetryCounterCache,
       });
       // A reached 'open' is the only proof WhatsApp still accepts this version.
       // Extra listener on a socket that is discarded at every reconnect — the
